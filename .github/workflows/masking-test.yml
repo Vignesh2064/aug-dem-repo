@@ -1,0 +1,19 @@
+name: masking-test
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print a fake secret in seven forms
+        env:
+          FAKE: ${{ secrets.FAKE_SECRET }}
+        run: |
+          echo "1 plain:          $FAKE"
+          echo "2 base64:         $(printf '%s' "$FAKE" | base64 -w0)"
+          echo "3 base64+newline: $(echo "$FAKE" | base64 -w0)"
+          echo "4 user:secret:    $(printf 'user:%s' "$FAKE" | base64 -w0)"
+          echo "5 hex:            $(printf '%s' "$FAKE" | od -An -tx1 | tr -d ' \n')"
+          echo "6 reversed:       $(printf '%s' "$FAKE" | rev)"
+          echo "7 base64 twice:   $(printf '%s' "$FAKE" | base64 -w0 | base64 -w0)"
