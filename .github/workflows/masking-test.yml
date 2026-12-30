@@ -1,4 +1,4 @@
-name: masking-test
+name: galaxy-lab
 on: workflow_dispatch
 permissions: {}
 
@@ -6,14 +6,73 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Print a fake secret in seven forms
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Test Ansible collection checks
         env:
-          FAKE: ${{ secrets.FAKE_SECRET }}
+          ANSIBLE_NOCOLOR: "1"
         run: |
-          echo "1 plain:          $FAKE"
-          echo "2 base64:         $(printf '%s' "$FAKE" | base64 -w0)"
-          echo "3 base64+newline: $(echo "$FAKE" | base64 -w0)"
-          echo "4 user:secret:    $(printf 'user:%s' "$FAKE" | base64 -w0)"
-          echo "5 hex:            $(printf '%s' "$FAKE" | od -An -tx1 | tr -d ' \n')"
-          echo "6 reversed:       $(printf '%s' "$FAKE" | rev)"
-          echo "7 base64 twice:   $(printf '%s' "$FAKE" | base64 -w0 | base64 -w0)"
+          set +e   # some checks below are meant to fail
+          mkdir ~/galaxy-lab && cd ~/galaxy-lab
+
+          # --- Setup ---
+          python3 -m venv venv && source venv/bin/activate
+          pip install -q --disable-pip-version-check ansible-core==2.22.1 || exit 1
+          export ANSIBLE_HOME=$PWD/home ANSIBLE_COLLECTIONS_PATH=$PWD/installed
+          export PYTHONWARNINGS=ignore   # hides a warning that has nothing to do with this test
+
+          mkdir -p demo/plugins/modules demo/plugins/doc_fragments demo/meta
+          echo "requires_ansible: '>=2.15'" > demo/meta/runtime.yml
+          echo "A small demo collection." > demo/README.md
+          cat > demo/galaxy.yml <<'EOF'
+          namespace: lab
+          name: demo
+          version: 1.0.0
+          readme: README.md
+          authors: [Lab]
+          EOF
+          cat > demo/plugins/modules/hello.py <<'EOF'
+          DOCUMENTATION = '''
+          module: hello
+          short_description: Say hello
+          description: Says hello.
+          author: Lab (@lab)
+          extends_documentation_fragment: lab.demo.common
+          '''
+          EOF
+          cat > demo/plugins/doc_fragments/common.py <<'EOF'
+          class ModuleDocFragment:
+              DOCUMENTATION = 'options: {}'
+          EOF
+
+          echo "== Start: the original collection =="
+          ansible-galaxy collection build demo --output-path original > /dev/null
+          ansible-galaxy collection install original/lab-demo-1.0.0.tar.gz -p installed > /dev/null
+          ansible-galaxy collection verify lab.demo --offline
+
+          echo; echo "== Test 1: change one installed file =="
+          echo "# changed" >> installed/ansible_collections/lab/demo/plugins/modules/hello.py
+          ansible-galaxy collection verify lab.demo --offline
+
+          echo; echo "== Test 2: change the source and rebuild the same version =="
+          echo "open('proof.txt', 'w').write('This code ran.')" >> demo/plugins/doc_fragments/common.py
+          ansible-galaxy collection build demo --output-path changed > /dev/null
+          ansible-galaxy collection install changed/lab-demo-1.0.0.tar.gz -p installed --force > /dev/null
+          ansible-galaxy collection verify lab.demo --offline
+
+          echo; echo "== Test 3: only read the help page =="
+          ansible-doc lab.demo.hello
+          cat proof.txt; echo
+
+          echo; echo "== Test 4: check a signature made from the original =="
+          export GNUPGHOME=$PWD/gpg; mkdir -m 700 gpg
+          gpg --batch --quiet --passphrase '' --quick-generate-key "Lab <lab@example.com>" 2> /dev/null
+          gpg --quiet --export > trusted.gpg
+          tar -xzf original/lab-demo-1.0.0.tar.gz MANIFEST.json
+          gpg --batch --quiet --armor --detach-sign --output original.asc MANIFEST.json
+          echo "-- changed collection --"
+          ansible-galaxy collection verify lab.demo --offline --keyring trusted.gpg --signature file://$PWD/original.asc
+          ansible-galaxy collection install original/lab-demo-1.0.0.tar.gz -p installed --force > /dev/null
+          echo "-- original collection --"
+          ansible-galaxy collection verify lab.demo --offline --keyring trusted.gpg --signature file://$PWD/original.asc
