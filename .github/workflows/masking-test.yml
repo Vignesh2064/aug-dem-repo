@@ -1,78 +1,70 @@
-name: galaxy-lab
+name: mcp-lab
 on: workflow_dispatch
 permissions: {}
-
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-node@v6
         with:
-          python-version: "3.13"
-      - name: Test Ansible collection checks
-        env:
-          ANSIBLE_NOCOLOR: "1"
+          node-version: 22
+      - name: Run the four tests
         run: |
-          set +e   # some checks below are meant to fail
-          mkdir ~/galaxy-lab && cd ~/galaxy-lab
-
-          # --- Setup ---
-          python3 -m venv venv && source venv/bin/activate
-          pip install -q --disable-pip-version-check ansible-core==2.22.1 || exit 1
-          export ANSIBLE_HOME=$PWD/home ANSIBLE_COLLECTIONS_PATH=$PWD/installed
-          export PYTHONWARNINGS=ignore   # hides a warning that has nothing to do with this test
-
-          mkdir -p demo/plugins/modules demo/plugins/doc_fragments demo/meta
-          echo "requires_ansible: '>=2.15'" > demo/meta/runtime.yml
-          echo "A small demo collection." > demo/README.md
-          cat > demo/galaxy.yml <<'EOF'
-          namespace: lab
-          name: demo
-          version: 1.0.0
-          readme: README.md
-          authors: [Lab]
-          EOF
-          cat > demo/plugins/modules/hello.py <<'EOF'
-          DOCUMENTATION = '''
-          module: hello
-          short_description: Say hello
-          description: Says hello.
-          author: Lab (@lab)
-          extends_documentation_fragment: lab.demo.common
-          '''
-          EOF
-          cat > demo/plugins/doc_fragments/common.py <<'EOF'
-          class ModuleDocFragment:
-              DOCUMENTATION = 'options: {}'
-          EOF
-
-          echo "== Start: the original collection =="
-          ansible-galaxy collection build demo --output-path original > /dev/null
-          ansible-galaxy collection install original/lab-demo-1.0.0.tar.gz -p installed > /dev/null
-          ansible-galaxy collection verify lab.demo --offline
-
-          echo; echo "== Test 1: change one installed file =="
-          echo "# changed" >> installed/ansible_collections/lab/demo/plugins/modules/hello.py
-          ansible-galaxy collection verify lab.demo --offline
-
-          echo; echo "== Test 2: change the source and rebuild the same version =="
-          echo "open('proof.txt', 'w').write('This code ran.')" >> demo/plugins/doc_fragments/common.py
-          ansible-galaxy collection build demo --output-path changed > /dev/null
-          ansible-galaxy collection install changed/lab-demo-1.0.0.tar.gz -p installed --force > /dev/null
-          ansible-galaxy collection verify lab.demo --offline
-
-          echo; echo "== Test 3: only read the help page =="
-          ansible-doc lab.demo.hello
-          cat proof.txt; echo
-
-          echo; echo "== Test 4: check a signature made from the original =="
-          export GNUPGHOME=$PWD/gpg; mkdir -m 700 gpg
-          gpg --batch --quiet --passphrase '' --quick-generate-key "Lab <lab@example.com>" 2> /dev/null
-          gpg --quiet --export > trusted.gpg
-          tar -xzf original/lab-demo-1.0.0.tar.gz MANIFEST.json
-          gpg --batch --quiet --armor --detach-sign --output original.asc MANIFEST.json
-          echo "-- changed collection --"
-          ansible-galaxy collection verify lab.demo --offline --keyring trusted.gpg --signature file://$PWD/original.asc
-          ansible-galaxy collection install original/lab-demo-1.0.0.tar.gz -p installed --force > /dev/null
-          echo "-- original collection --"
-          ansible-galaxy collection verify lab.demo --offline --keyring trusted.gpg --signature file://$PWD/original.asc
+          set +e
+          PKG=@agent-infra/mcp-server-commands
+          IP=$(hostname -I | awk '{print $1}')
+          BODY='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo HELLO-FROM-MCP"}}}'
+          mkdir -p lab/old lab/new lab/ci
+          for d in old new; do
+            (cd lab/$d && npm init -y > /dev/null)
+          done
+          (cd lab/old && npm install --ignore-scripts $PKG@1.2.29 > npm.log 2>&1) &
+          (cd lab/new && npm install --ignore-scripts $PKG@1.2.30 > npm.log 2>&1) &
+          wait
+          ver() { node -p "require('./lab/$1/node_modules/$PKG/package.json').version"; }
+          ask() {
+            R=$(curl -s --noproxy '*' -m 5 -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d "$BODY" "http://$2:$3/mcp")
+            RC=$?
+            case "$R" in
+              *HELLO-FROM-MCP*) echo "$1: COMMAND RAN, no login asked" ;;
+              *) [ $RC -eq 7 ] && echo "$1: connection refused" || echo "$1: other result, curl code $RC" ;;
+            esac
+          }
+          start() {
+            DIR=$1; PORT=$2; shift 2
+            node lab/$DIR/node_modules/$PKG/dist/index.cjs --port $PORT "$@" > server-$PORT.log 2>&1 &
+            SERVER=$!
+            for i in $(seq 1 20); do
+              grep -qE 'listening at|Failed' server-$PORT.log && break
+              sleep 0.5
+            done
+            grep -m1 -E 'Failed' server-$PORT.log
+          }
+          echo "TEST 1: old version, default settings"
+          echo "installed: $(ver old)"
+          start old 8091
+          ask "from this machine" 127.0.0.1 8091
+          ask "through the network address" $IP 8091
+          kill $SERVER 2> /dev/null
+          echo
+          echo "TEST 2: fixed version, default settings"
+          echo "installed: $(ver new)"
+          start new 8092
+          ask "from this machine" 127.0.0.1 8092
+          ask "through the network address" $IP 8092
+          kill $SERVER 2> /dev/null
+          echo
+          echo "TEST 3: fixed version with --host 0.0.0.0"
+          echo "installed: $(ver new)"
+          start new 8093 --host 0.0.0.0
+          ask "from this machine" 127.0.0.1 8093
+          ask "through the network address" $IP 8093
+          kill $SERVER 2> /dev/null
+          echo
+          echo "TEST 4: npm ci with the old lockfile"
+          cp lab/old/package.json lab/old/package-lock.json lab/ci/
+          echo "package.json allows: $(node -p "require('./lab/ci/package.json').dependencies['$PKG']")"
+          (cd lab/ci && npm ci --ignore-scripts > npm.log 2>&1)
+          echo "installed: $(ver ci)"
+          exit 0
